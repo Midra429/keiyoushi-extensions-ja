@@ -5,13 +5,14 @@ import eu.kanade.tachiyomi.source.model.MangasPage
 import eu.kanade.tachiyomi.source.model.Page
 import eu.kanade.tachiyomi.source.model.SChapter
 import eu.kanade.tachiyomi.source.model.SManga
-import eu.kanade.tachiyomi.source.model.SMangaUpdate
 import keiyoushi.annotation.Source
 import keiyoushi.lib.coverbackground.CoverBackgroundInterceptor
 import keiyoushi.lib.coverbackground.withCoverBackground
+import keiyoushi.network.Fetch
 import keiyoushi.network.get
 import keiyoushi.network.rateLimit
 import keiyoushi.source.KeiSource
+import keiyoushi.source.SMangaUpdate
 import keiyoushi.utils.asJsoup
 import keiyoushi.utils.parseAs
 import keiyoushi.utils.tryParseDate
@@ -66,7 +67,7 @@ abstract class OnePunchMan : KeiSource() {
         fetchDetails: Boolean,
         fetchChapters: Boolean,
     ): SMangaUpdate {
-        val document = client.get(baseUrl).asJsoup()
+        val document = client.get(baseUrl, Fetch.DOCUMENT).asJsoup()
         val chapterList = document.select("a[href^=/fc2-imageviewer/?]").map { element ->
             SChapter.create().apply {
                 setUrlWithoutDomain(element.absUrl("href"))
@@ -87,7 +88,7 @@ abstract class OnePunchMan : KeiSource() {
         val albumId = chapterUrl.queryParameter("aid")!!
         val imageSetId = chapterUrl.queryParameter("iid")!!
         val imageRoot = "$baseUrl/fc2-imageviewer/$albumId/$imageSetId/"
-        val data = client.get("${imageRoot}metadata.json").parseAs<ImageSetDto>()
+        val data = client.get("${imageRoot}metadata.json", Fetch.XHR).parseAs<ImageSetDto>()
         return data.imageItemList.mapIndexed { index, image ->
             val imageUrl = imageRoot.toHttpUrl().newBuilder()
                 .addPathSegment(image.fileName)

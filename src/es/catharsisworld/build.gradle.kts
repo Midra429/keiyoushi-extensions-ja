@@ -6,7 +6,8 @@ plugins {
 
 keiyoushi {
     name = "Catharsis World"
-    versionCode = 3
+    versionCode = 12
+    theme = "catharsis"
     contentWarning = ContentWarning.MIXED
     libVersion = "1.6"
 

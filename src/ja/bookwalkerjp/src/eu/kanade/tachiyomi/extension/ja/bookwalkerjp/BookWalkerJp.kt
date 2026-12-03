@@ -9,7 +9,6 @@ import eu.kanade.tachiyomi.source.model.MangasPage
 import eu.kanade.tachiyomi.source.model.Page
 import eu.kanade.tachiyomi.source.model.SChapter
 import eu.kanade.tachiyomi.source.model.SManga
-import eu.kanade.tachiyomi.source.model.SMangaUpdate
 import keiyoushi.annotation.Source
 import keiyoushi.lib.coverbackground.CoverBackgroundInterceptor
 import keiyoushi.lib.publus.PublusAuthHandler
@@ -17,9 +16,11 @@ import keiyoushi.lib.publus.PublusContent
 import keiyoushi.lib.publus.PublusInterceptor
 import keiyoushi.lib.publus.fetchPages
 import keiyoushi.lib.publus.parseFragmentOrNull
+import keiyoushi.network.Fetch
 import keiyoushi.network.addCookie
 import keiyoushi.network.get
 import keiyoushi.source.KeiSource
+import keiyoushi.source.SMangaUpdate
 import keiyoushi.utils.WebViewTimeoutException
 import keiyoushi.utils.asJsoup
 import keiyoushi.utils.firstInstance
@@ -66,12 +67,12 @@ abstract class BookWalkerJp :
 
     override suspend fun getPopularManga(page: Int): MangasPage {
         val url = categoryListingUrl(baseUrl, "rank", page)
-        return client.get(url, desktopHeaders).asJsoup().toMangasPage()
+        return client.get(url, desktopHeaders, Fetch.DOCUMENT).asJsoup().toMangasPage()
     }
 
     override suspend fun getLatestUpdates(page: Int): MangasPage {
         val url = categoryListingUrl(baseUrl, "release", page)
-        return client.get(url, desktopHeaders).asJsoup().toMangasPage()
+        return client.get(url, desktopHeaders, Fetch.DOCUMENT).asJsoup().toMangasPage()
     }
 
     override suspend fun getSearchMangaList(page: Int, query: String, filters: FilterList): MangasPage {
@@ -83,7 +84,7 @@ abstract class BookWalkerJp :
                 .addQueryParameter("holdBook-series", "1")
                 .addQueryParameter("page", page.toString())
                 .build()
-            val result = client.get(url, desktopHeaders, cacheControl = CacheControl.FORCE_NETWORK)
+            val result = client.get(url, desktopHeaders, Fetch.XHR, CacheControl.FORCE_NETWORK)
                 .parseAs<LibraryResponse>().holdBookList
             val hasNextPage = page < result.totalPage
             val mangas = result.entities.map { it.toSManga() }.distinctBy { it.url }
@@ -97,7 +98,7 @@ abstract class BookWalkerJp :
             .addQueryParameter("np", "0")
             .addQueryParameter("page", page.toString())
             .build()
-        return client.get(url, desktopHeaders).asJsoup().toMangasPage()
+        return client.get(url, desktopHeaders, Fetch.DOCUMENT).asJsoup().toMangasPage()
     }
 
     override fun getFilterList(data: JsonElement?) = FilterList(
@@ -118,7 +119,7 @@ abstract class BookWalkerJp :
         val hideLocked = preferences.getBoolean(HIDE_LOCKED_PREF_KEY, false)
         val hideFree = preferences.getBoolean(HIDE_FREE_PREF_KEY, true)
         val isBook = manga.url.startsWith("de")
-        val seriesDoc = if (!isBook) client.get(seriesUrl(manga.url), desktopHeaders).asJsoup() else null
+        val seriesDoc = if (!isBook) client.get(seriesUrl(manga.url), desktopHeaders, Fetch.DOCUMENT).asJsoup() else null
         val wayomi = seriesDoc?.selectFirst(".p-episode__list") != null
         val (details, firstListPage) = fetchBookDetails(manga, seriesDoc, wayomi)
 
@@ -130,7 +131,8 @@ abstract class BookWalkerJp :
                 details.seriesId == null -> client.get(
                     "$baseUrl/${details.mangaUrl}/",
                     desktopHeaders,
-                    cacheControl = CacheControl.FORCE_NETWORK,
+                    Fetch.DOCUMENT,
+                    CacheControl.FORCE_NETWORK,
                 ).asJsoup()
                     .toStandaloneChapter(details, hideLocked, hideFree)?.let { listOf(it.toSChapter()) }.orEmpty()
 
@@ -150,11 +152,11 @@ abstract class BookWalkerJp :
         val bookId = when {
             manga.url.startsWith("de") -> manga.url
             wayomi -> seriesDoc!!.firstEpisodeId()
-            else -> client.get(seriesListUrl(manga.url, 1), desktopHeaders).asJsoup()
+            else -> client.get(seriesListUrl(manga.url, 1), desktopHeaders, Fetch.DOCUMENT).asJsoup()
                 .also { firstListPage = it }
                 .firstBookId()
         }
-        val details = client.get(booksUpdatesUrl(bookId)).parseAs<List<DetailsResponse>>().first()
+        val details = client.get(booksUpdatesUrl(bookId), Fetch.XHR).parseAs<List<DetailsResponse>>().first()
         return details to firstListPage
     }
 
@@ -166,14 +168,14 @@ abstract class BookWalkerJp :
     ): List<SChapter> {
         val chapters = mutableListOf<SChapter>()
         var page = 1
-        var document = firstPage ?: client.get(seriesListUrl(seriesId, page), desktopHeaders).asJsoup()
+        var document = firstPage ?: client.get(seriesListUrl(seriesId, page), desktopHeaders, Fetch.DOCUMENT).asJsoup()
         while (true) {
             val items = document.select(".m-tile-list .m-book-item")
             if (items.isEmpty()) break
             items.mapNotNullTo(chapters) { it.toSChapter(hideLocked, hideFree) }
             if (!document.hasNextPage()) break
             page++
-            document = client.get(seriesListUrl(seriesId, page), desktopHeaders).asJsoup()
+            document = client.get(seriesListUrl(seriesId, page), desktopHeaders, Fetch.DOCUMENT).asJsoup()
         }
         return chapters.reversed()
     }
@@ -255,14 +257,14 @@ abstract class BookWalkerJp :
             cookies.find { it.name == "u2" }?.let { addQueryParameter("u2", it.value) }
         }.build()
 
-        client.get(refreshUrl).parseAs<PublusContent>().authInfo?.toAuth(bid = "0")
+        client.get(refreshUrl, Fetch.XHR).parseAs<PublusContent>().authInfo?.toAuth(bid = "0")
     }
 
     override fun getChapterUrl(chapter: SChapter): String = chapter.memo["viewerUrl"]?.string ?: throw Exception("章の一覧を更新してください。")
 
     override suspend fun getPageList(chapter: SChapter): List<Page> {
         val chapterUrl =
-            client.get(getChapterUrl(chapter), desktopHeaders, ensureSuccess = false).use { it.request.url }
+            client.get(getChapterUrl(chapter), desktopHeaders, Fetch.DOCUMENT, ensureSuccess = false).use { it.request.url }
         val cid = chapterUrl.queryParameter("cid")
         val cty = chapterUrl.queryParameter("cty")?.toIntOrNull()
         val host = chapterUrl.host
@@ -285,7 +287,7 @@ abstract class BookWalkerJp :
                 } else {
                     "$viewerUrl/browserWebApi/03/getLoader"
                 }
-                val loaderScript = client.get(loaderUrl).body.string()
+                val loaderScript = client.get(loaderUrl, Fetch.SCRIPT).body.string()
                 cr = fetchCr(loaderScript, chapterUrl.toString())
             }
 
@@ -305,7 +307,7 @@ abstract class BookWalkerJp :
                 addQueryParameter("BID", "0") // universal
             }.build()
 
-            val content = client.get(cApiUrl).parseAs<PublusContent>()
+            val content = client.get(cApiUrl, Fetch.XHR).parseAs<PublusContent>()
             val contentUrl = content.url
                 ?: throw Exception("WebViewでログインし、この章をレンタルまたは購入してください。")
 
@@ -355,8 +357,8 @@ abstract class BookWalkerJp :
         }
     }
 
-    override fun imageRequest(page: Page): Request {
-        val request = super.imageRequest(page)
+    override fun getImageRequest(page: Page): Request {
+        val request = super.getImageRequest(page)
         val session = request.url.fragment?.parseFragmentOrNull()?.extra ?: return request
         val auth = runBlocking { publusAuth.currentAuth(session["cid"]!!, session) } ?: return request
         val url = auth.applyTo(request.url.newBuilder().query(null)).build()

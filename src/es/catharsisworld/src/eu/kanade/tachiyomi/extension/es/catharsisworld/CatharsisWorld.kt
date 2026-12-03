@@ -1,344 +1,461 @@
 package eu.kanade.tachiyomi.extension.es.catharsisworld
 
-import android.graphics.Bitmap
-import android.graphics.BitmapFactory
-import android.graphics.Canvas
-import android.graphics.Paint
-import android.graphics.Rect
-import android.util.Base64
+import android.os.Build
+import android.util.LruCache
+import androidx.preference.ListPreference
+import androidx.preference.PreferenceScreen
+import eu.kanade.tachiyomi.multisrc.catharsis.Catharsis
+import eu.kanade.tachiyomi.multisrc.catharsis.LiveRequest
+import eu.kanade.tachiyomi.multisrc.catharsis.LiveTokenDto
+import eu.kanade.tachiyomi.multisrc.catharsis.MangaDto
+import eu.kanade.tachiyomi.multisrc.catharsis.READER_CHANGED
+import eu.kanade.tachiyomi.multisrc.catharsis.ReaderPassRequest
+import eu.kanade.tachiyomi.multisrc.catharsis.ReaderSigner
 import eu.kanade.tachiyomi.network.HttpException
-import eu.kanade.tachiyomi.source.model.FilterList
-import eu.kanade.tachiyomi.source.model.MangasPage
+import eu.kanade.tachiyomi.source.ConfigurableSource
 import eu.kanade.tachiyomi.source.model.Page
 import eu.kanade.tachiyomi.source.model.SChapter
-import eu.kanade.tachiyomi.source.model.SManga
-import eu.kanade.tachiyomi.source.model.SMangaUpdate
 import keiyoushi.annotation.Source
+import keiyoushi.network.Fetch
+import keiyoushi.network.fetch
 import keiyoushi.network.get
 import keiyoushi.network.post
 import keiyoushi.network.rateLimit
-import keiyoushi.source.KeiSource
-import keiyoushi.utils.firstInstance
-import keiyoushi.utils.firstInstanceOrNull
-import keiyoushi.utils.hmacSha256
+import keiyoushi.utils.asJsoup
+import keiyoushi.utils.attrOrNull
+import keiyoushi.utils.getIntOrNull
+import keiyoushi.utils.getPreferencesLazy
+import keiyoushi.utils.getTurnstileToken
+import keiyoushi.utils.intOrNull
+import keiyoushi.utils.longOrNull
 import keiyoushi.utils.parseAs
-import keiyoushi.utils.toJsonElement
+import keiyoushi.utils.stringOrNull
 import keiyoushi.utils.toJsonRequestBody
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.serialization.SerializationException
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import okhttp3.Cookie
 import okhttp3.Headers
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.Interceptor
-import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
-import okhttp3.ResponseBody.Companion.toResponseBody
-import okio.Buffer
-import java.util.concurrent.ConcurrentHashMap
-import kotlin.random.Random
+import org.jsoup.nodes.Document
+import java.io.IOException
+import kotlin.time.Clock
+import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.Duration.Companion.minutes
 import kotlin.time.Duration.Companion.seconds
+import kotlin.time.Instant
 
 @Source
-abstract class CatharsisWorld : KeiSource() {
+abstract class CatharsisWorld :
+    Catharsis(),
+    ConfigurableSource {
 
-    private val apiUrl get() = "$baseUrl/api"
-
-    override fun OkHttpClient.Builder.configureClient(): OkHttpClient.Builder = rateLimit(3, 1.seconds) { it.host == baseUrl.toHttpUrl().host }
-        .addInterceptor(::signatureInterceptor)
-        .addInterceptor(::pageInterceptor)
-
-    override fun Headers.Builder.configureHeaders(): Headers.Builder = add("System", "catharsis")
-        .add("X-FK-Sistema", "3")
-
-    override suspend fun getPopularManga(page: Int) = searchMangas(page, "", "-n_visitas", null, emptyList())
-
-    override suspend fun getLatestUpdates(page: Int) = searchMangas(page, "", "-fecha_ultimo_capitulo", null, emptyList())
-
-    override suspend fun getSearchMangaList(page: Int, query: String, filters: FilterList): MangasPage {
-        val genres = filters.firstInstanceOrNull<GenreFilter>()?.state.orEmpty().filter { it.state }.map { it.id }
-        return searchMangas(
-            page = page,
-            query = query,
-            sort = filters.firstInstance<SortFilter>().value,
-            status = filters.firstInstance<StatusFilter>().value,
-            genres = genres,
-        )
-    }
-
-    private suspend fun searchMangas(page: Int, query: String, sort: String, status: String?, genres: List<String>): MangasPage {
-        val url = "$apiUrl/mangas".toHttpUrl().newBuilder().apply {
-            addQueryParameter("page", page.toString())
-            addQueryParameter("limit", PAGE_SIZE.toString())
-            if (query.isNotBlank()) addQueryParameter("name", query.trim())
-            if (genres.isNotEmpty()) addQueryParameter("genre", genres.joinToString("|"))
-            status?.let { addQueryParameter("status", it) }
-            addQueryParameter("sort", sort)
-        }.build()
-        val result = client.get(url).parseAs<MangaListDto>()
-        return MangasPage(result.data.map { it.toSManga(baseUrl) }, page < result.totalPages)
-    }
-
-    override val supportsFilterFetching = true
-
-    override suspend fun fetchFilterData(): JsonElement = client.get("$apiUrl/mangas/genres").parseAs<List<GenreDto>>().toJsonElement()
-
-    override fun getFilterList(data: JsonElement?) = FilterList(
-        buildList {
-            add(SortFilter())
-            add(StatusFilter())
-            data?.parseAs<List<GenreDto>>()?.let { genres ->
-                add(GenreFilter(genres.map { GenreCheckBox(it.nombre, it.id) }))
-            }
-        },
-    )
-
-    override suspend fun getMangaByUrl(url: HttpUrl): SManga? {
-        if (url.host != baseUrl.toHttpUrl().host) return null
-        val segments = url.pathSegments
-        if (segments.size < 2 || segments[0] != "manga") return null
-        return client.get("$apiUrl/mangas/${segments[1]}").parseAs<MangaDto>().toSMangaDetails(baseUrl)
-    }
-
-    override fun getMangaUrl(manga: SManga) = "$baseUrl/manga/${manga.url}"
-
-    override fun getChapterUrl(chapter: SChapter): String {
-        val (mangaId, number) = chapter.url.split("/", limit = 2)
-        return "$baseUrl/manga/$mangaId/chapter/$number"
-    }
-
-    override suspend fun fetchMangaUpdate(
-        manga: SManga,
-        chapters: List<SChapter>,
-        fetchDetails: Boolean,
-        fetchChapters: Boolean,
-    ): SMangaUpdate {
-        val dto = client.get("$apiUrl/mangas/${manga.url}").parseAs<MangaDto>()
-        return SMangaUpdate(
-            dto.toSMangaDetails(baseUrl),
-            dto.capitulos
-                .filter { it.estado == null || it.estado == "publicado" }
-                .sortedByDescending { it.number }
-                .map { it.toSChapter(manga.url) },
-        )
-    }
-
-    override suspend fun getPageList(chapter: SChapter): List<Page> {
-        val url = "$apiUrl/mangas/${chapter.url}"
-        val dto = try {
-            client.get(url).parseAs<PagesDto>()
-        } catch (e: HttpException) {
-            if (e.code == 401) {
-                throw Exception("This chapter requires login on the website")
-            }
-            throw e
+    private val preferences by getPreferencesLazy {
+        if (contains(OLD_HD_PREF)) {
+            edit()
+                .putString(QUALITY_PREF, if (getBoolean(OLD_HD_PREF, false)) "hd" else "hq")
+                .remove(OLD_HD_PREF)
+                .apply()
         }
-        val token = dto.chapterSessionToken
-            ?: throw IllegalStateException("Missing chapter session token")
-        val chapterId = token.split(".").firstOrNull()
-            ?.let { Base64.decode(it, Base64.URL_SAFE or Base64.NO_PADDING or Base64.NO_WRAP) }
-            ?.decodeToString()
-            ?.let { it.parseAs<ChapterTokenPayload>().cid }
-            ?: throw IllegalStateException("Invalid chapter session token")
-        return dto.paginas.mapIndexed { i, pageDto ->
-            val ticket = client.post(
-                "$apiUrl/mangas/chapters/$chapterId/page-ticket",
-                headers = headers,
-                body = PageTicketRequest(pageDto.index, token).toJsonRequestBody(),
-            ).parseAs<PageTicketResponse>()
-            xorKeys[ticket.signedToken] = ticket.xorByte
-            ticket.scrambleKey?.let { scrambleKeys[ticket.signedToken] = it }
-            Page(i, imageUrl = "$apiUrl/mangas/pages/${ticket.signedToken}")
-        }
+        if (contains(OLD_WEBVIEW_PREF)) edit().remove(OLD_WEBVIEW_PREF).apply()
     }
 
-    private val xorKeys = ConcurrentHashMap<String, Int>()
-    private val scrambleKeys = ConcurrentHashMap<String, String>()
+    override val apiUrl get() = "$baseUrl/api"
 
-    override fun imageRequest(page: Page): Request = super.imageRequest(page).newBuilder()
-        .addHeader("X-Catharsis-Reader", "1")
+    override val apiHeaders get() = headersBuilder()
+        .set("Accept", "application/json, text/plain, */*")
+        .set("System", "catharsis")
+        .set("X-FK-Sistema", "3")
         .build()
 
-    // Page images are XOR-ed with a single-byte key unless they already start with an image signature
-    private fun signatureInterceptor(chain: Interceptor.Chain): Response {
+    override val mangaPath = "manga"
+
+    override fun mangaKey(manga: MangaDto) = manga.id.toString()
+
+    // The site shows a Manga badge on series without a type
+    override val defaultType = "Manga"
+
+    // The app's User-Agent, which the extension's own requests send
+    @Volatile
+    private var appUserAgent = ""
+
+    override fun Headers.Builder.configureHeaders(): Headers.Builder {
+        appUserAgent = get("User-Agent").orEmpty()
+        return set("User-Agent", WEBVIEW_USER_AGENT)
+    }
+
+    private fun appUserAgentInterceptor(chain: Interceptor.Chain): Response {
         val request = chain.request()
-        if (!request.url.encodedPath.startsWith("/api/")) {
-            return chain.proceed(request)
+        if (request.header("User-Agent") != WEBVIEW_USER_AGENT) return chain.proceed(request)
+        return chain.proceed(request.newBuilder().header("User-Agent", appUserAgent).build())
+    }
+
+    override fun OkHttpClient.Builder.addReaderInterceptors(): OkHttpClient.Builder = addInterceptor(::appUserAgentInterceptor)
+        .addInterceptor(::pageInterceptor)
+        // Page budget the site allows a guest reader
+        .rateLimit(3, 7500.milliseconds) { it.encodedPath.startsWith("/lector/p/") }
+
+    override fun getChapterUrl(chapter: SChapter) = chapterPageUrl(chapter.url).toString()
+
+    override suspend fun getPageList(chapter: SChapter): List<Page> {
+        val session = sessionMutex.withLock { openChapter(chapter.url) }
+        return List(session.pageTokens.size) { i ->
+            val url = HttpUrl.Builder()
+                .scheme("http")
+                .host(PAGE_HOST)
+                .addPathSegments(chapter.url)
+                .addQueryParameter("page", i.toString())
+                .build()
+            Page(i, imageUrl = url.toString())
         }
-        val timestamp = System.currentTimeMillis().toString()
-        val nonce = generateNonce()
-        val signature = "$timestamp:$nonce:${request.method}".hmacSha256(HMAC_KEY.encodeToByteArray()).toHexString()
-        val newRequest = request.newBuilder()
-            .addHeader("x-catharsis-time", timestamp)
-            .addHeader("x-catharsis-nonce", nonce)
-            .addHeader("x-catharsis-sig", signature)
-            .build()
-        return chain.proceed(newRequest)
     }
 
-    private fun generateNonce(): String {
-        val chars = ('a'..'z') + ('A'..'Z') + ('0'..'9')
-        return (1..16).map { chars[Random.nextInt(chars.size)] }.joinToString("")
+    // The cw_rp cookie /lector/pase sets for a solved Turnstile; caller holds sessionMutex
+    private suspend fun turnstilePass(chapterPage: HttpUrl, fetch: Fetch, renew: Boolean) {
+        if (!renew && passCookie() != null) return
+        val system = client.get("$apiUrl/system", apiHeaders, fetch).parseAs<TurnstileSystemDto>()
+        val token = getTurnstileToken(chapterPage.toString(), system.turnstileSitekey, appUserAgent, action = "reader")
+        client.post("$baseUrl/lector/pase", fetch, ReaderPassRequest(token, system.turnstileSitekey).toJsonRequestBody(), ensureSuccess = false)
+            .ensureSiteSuccess()
+            .close()
+        passCookie() ?: throw Exception(PASS_REFUSED)
     }
 
+    private fun passCookie(): Cookie? {
+        val now = Clock.System.now().toEpochMilliseconds()
+        return client.cookieJar.loadForRequest(baseUrl.toHttpUrl())
+            .firstOrNull { it.name == PASS_COOKIE && it.expiresAt > now + 1.minutes.inWholeMilliseconds }
+    }
+
+    // Page image: the chapter's page token, signed, with the heartbeat's live token
     private fun pageInterceptor(chain: Interceptor.Chain): Response {
         val request = chain.request()
-        val path = request.url.encodedPath
-        if (!path.startsWith("/api/mangas/pages/")) return chain.proceed(request)
-        val response = chain.proceed(request)
-        if (!response.isSuccessful) return response
-
-        val signedToken = request.url.pathSegments.lastOrNull() ?: return response
-        val xorByte = xorKeys[signedToken] ?: return response
-
-        val body = response.body
-        val source = body.source()
-        if (!source.request(HEADER_SIZE.toLong())) return response
-        if (source.buffer.size < HEADER_SIZE) return response
-        val header = source.buffer.snapshot(HEADER_SIZE).toByteArray()
-        val decoded = header.xor(xorByte)
-        if (isImage(header) || !isImage(decoded)) return response
-
-        val bytes = body.bytes()
-        val decodedBytes = bytes.xor(xorByte)
-        val scrambleKey = scrambleKeys[signedToken]
-        val bitmap = BitmapFactory.decodeByteArray(decodedBytes, 0, decodedBytes.size)
-        if (bitmap == null || scrambleKey == null || bitmap.width < 800 || bitmap.height < 800) {
-            return response.newBuilder()
-                .body(decodedBytes.toResponseBody(body.contentType()))
-                .build()
+        if (request.url.host != PAGE_HOST) return chain.proceed(request)
+        val chapterUrl = request.url.encodedPath.removePrefix("/")
+        val pageIndex = request.url.queryParameter("page")!!.toInt()
+        return try {
+            val session = runBlocking { chapterSession(chapterUrl) }
+            session.failure?.let { throw it }
+            synchronized(session) { fetchPage(chain, request, session, pageIndex) }
+                ?: runBlocking { chapterSession(chapterUrl, rejected = session) }.let { reopened ->
+                    synchronized(reopened) { fetchPage(chain, request, reopened, pageIndex) } ?: run {
+                        val error = when {
+                            reopened.passSpent -> Exception(PASS_REFUSED)
+                            reopened.passExpired -> Exception(PASS_EXPIRED)
+                            else -> IOException(READER_CHANGED)
+                        }
+                        reopened.failure = error
+                        throw error
+                    }
+                }
+        } catch (e: Exception) {
+            throw e as? IOException ?: IOException(e.message, e)
         }
-        val descrambled = descramble(bitmap, scrambleKey)
-        bitmap.recycle()
-        val out = Buffer()
-        descrambled.compress(Bitmap.CompressFormat.PNG, 100, out.outputStream())
-        descrambled.recycle()
-        return response.newBuilder()
-            .body(out.readByteArray().toResponseBody("image/png".toMediaType()))
+    }
+
+    // The page as the site's reader draws it; null when the site wants a new reader pass.
+    // Callers hold the session's lock, so each request carries the newest live token
+    private fun fetchPage(chain: Interceptor.Chain, request: Request, session: ChapterSession, pageIndex: Int): Response? {
+        val token = session.pageTokens[pageIndex]
+        val url = baseUrl.toHttpUrl().newBuilder()
+            .addPathSegments("lector/p")
+            .addPathSegment(token)
+            .addQueryParameter("q", preferences.getString(QUALITY_PREF, QUALITY_DEFAULT))
+            .build()
+        var liveRetried = false
+        var waited = 0L
+        while (true) {
+            val liveToken = liveToken(chain, request, session) ?: return null
+            val signer = session.signer
+            val (proofName, proof) = signer.proof("p", token, Clock.System.now().toEpochMilliseconds())
+            val pageRequest = request.newBuilder()
+                .url(url)
+                .fetch(session.fetch)
+                .header(signer.buildName, signer.buildId)
+                .header(proofName, proof)
+                .header("X-Catharsis-Reader", "1")
+                .header(signer.liveName, liveToken)
+                .build()
+            val response = chain.proceed(pageRequest)
+            when (response.code) {
+                401, 403, 409 -> {
+                    val code = response.apiError()?.code
+                    when {
+                        // A stale live token is minted again once, like the site's reader
+                        code == "LIVE_REQUIRED" && !liveRetried -> {
+                            liveRetried = true
+                            session.liveToken = null
+                        }
+                        response.code == 403 && code == "READER_PASS_REQUIRED" -> {
+                            session.passSpent = true
+                            return null
+                        }
+                        code == "LOGIN_REQUIRED" -> runBlocking { loginRequired() }
+                        response.code == 403 -> throw response.siteError(code)
+                        else -> {
+                            if (response.code == 401) session.passExpired = true
+                            return null
+                        }
+                    }
+                }
+                // Waits out READING_TOO_FAST like the site's reader
+                429 -> {
+                    val error = response.apiError()
+                    if (error?.code != "READING_TOO_FAST") throw HttpException(429)
+                    // Without a wait to honour, the site has spent the reader pass
+                    val delay = error.retryAfterMs?.takeIf { it > 0 }?.plus(150) ?: run {
+                        session.passSpent = true
+                        return null
+                    }
+                    if (waited + delay > PACE_WAIT.inWholeMilliseconds) throw HttpException(429)
+                    Thread.sleep(delay)
+                    waited += delay
+                }
+                else -> {
+                    if (!response.isSuccessful) return response
+                    return response.pageImage()
+                }
+            }
+        }
+    }
+
+    // Minted again every 20 s like the site's heartbeat; null when the site wants a new reader pass
+    private fun liveToken(chain: Interceptor.Chain, request: Request, session: ChapterSession): String? = synchronized(session) {
+        val now = Clock.System.now()
+        session.liveToken?.takeIf { now - it.mintedAt < LIVE_REFRESH }?.let { return it.value }
+        val signer = session.signer
+        val url = baseUrl.toHttpUrl().newBuilder()
+            .addPathSegment("lector")
+            .addPathSegment(signer.livePath)
+            .build()
+        val (proofName, proof) = signer.proof("v", session.heartbeat, now.toEpochMilliseconds())
+        val heartbeat = request.newBuilder()
+            .url(url)
+            .post(LiveRequest(session.heartbeat).toJsonRequestBody())
+            .fetch(session.fetch)
+            .header(signer.buildName, signer.buildId)
+            .header(proofName, proof)
+            .build()
+        val response = chain.proceed(heartbeat)
+        // 401: the pass expired; 404: the heartbeat path of an older reader build
+        if (response.code == 401 || response.code == 404) {
+            response.close()
+            if (response.code == 401) session.passSpent = true
+            return null
+        }
+        val liveToken = response.ensureSiteSuccess().parseAs<LiveTokenDto>().token
+        session.liveToken = LiveToken(liveToken, now)
+        val presence = request.newBuilder()
+            .url("$apiUrl/presence/heartbeat")
+            .post(session.presence.toJsonRequestBody())
+            .fetch(session.fetch)
+            .build()
+        chain.proceed(presence).close()
+        liveToken
+    }
+
+    private class ChapterLoad(val blob: String, val chapterId: Long, val seriesName: String?)
+
+    // The site's anonymous reader id, kept for the install
+    private val guestId: String
+        get() = preferences.getString(GUEST_ID_PREF, null) ?: run {
+            val random = (1..7).map { GUEST_ID_CHARS.random() }.joinToString("")
+            "GUEST-${Clock.System.now().toEpochMilliseconds().toString(36)}-$random"
+                .also { preferences.edit().putString(GUEST_ID_PREF, it).apply() }
+        }
+
+    private val syncHeaders get() = headersBuilder()
+        .set("X-Catharsis-Decoy", "client")
+        .build()
+
+    private class LiveToken(val value: String, val mintedAt: Instant)
+
+    private class ChapterSession(
+        val signer: ReaderSigner,
+        val pageTokens: List<String>,
+        val heartbeat: String,
+        val fetch: Fetch,
+        val presence: PresenceRequest,
+    ) {
+        @Volatile var liveToken: LiveToken? = null
+
+        @Volatile var passSpent = false
+
+        @Volatile var passExpired = false
+
+        // Why the reopened session failed; the chapter's other pages fail with it without asking again
+        @Volatile var failure: Exception? = null
+    }
+
+    private class FailedOpen(val chapterUrl: String, val failedAt: Instant, val error: Exception)
+
+    private val sessionMutex = Mutex()
+    private val chapterSessions = LruCache<String, ChapterSession>(10)
+    private var failedOpen: FailedOpen? = null
+
+    // Session for pageInterceptor; a failed open replays for a minute
+    private suspend fun chapterSession(chapterUrl: String, rejected: ChapterSession? = null): ChapterSession = sessionMutex.withLock {
+        val now = Clock.System.now()
+        chapterSessions[chapterUrl]
+            ?.takeIf { it !== rejected }
+            ?.let { return@withLock it }
+        failedOpen
+            ?.takeIf { it.chapterUrl == chapterUrl && now - it.failedAt < 1.minutes }
+            ?.let { throw it.error }
+        try {
+            openChapter(chapterUrl, renewPass = rejected?.passSpent == true)
+        } catch (e: Exception) {
+            failedOpen = FailedOpen(chapterUrl, now, e)
+            throw e
+        }
+    }
+
+    // Caller holds sessionMutex
+    private suspend fun openChapter(chapterUrl: String, renewPass: Boolean = false): ChapterSession {
+        val chapterPage = chapterPageUrl(chapterUrl)
+        val fetch = Fetch.XHR.from(chapterPage)
+        if (renewPass) turnstilePass(chapterPage, fetch, renew = true)
+        // Like a page load, the chapter page carries its loader data; .data only after a new reader pass
+        val page = client.get(chapterPage, Fetch.DOCUMENT, ensureSuccess = false).ensureSiteSuccess()
+        val document = page.asJsoup()
+        val signer = readerSigner(document, chapterPage)
+        val arrival = PresenceRequest(chapterPage.encodedPath, "CATHARSIS", "mobile", guestId, null, null, null)
+        client.post("$apiUrl/presence/heartbeat", fetch, arrival.toJsonRequestBody()).close()
+        val load = loadChapter(document.loaderData(), page, signer)
+            ?: run {
+                turnstilePass(chapterPage, fetch, renew = true)
+                val data = client.get(chapterPageUrl(chapterUrl, ".data"), fetch, ensureSuccess = false).ensureSiteSuccess()
+                loadChapter(data.parseAs<JsonArray>(), data, signer)
+            }
+            ?: throw Exception("No se pudo verificar el lector; vuelve a abrir el capítulo")
+        val data = try {
+            signer.decryptLoader(load.blob).parseAs<ReaderDataDto>()
+        } catch (e: SerializationException) {
+            throw IOException(READER_CHANGED, e)
+        }
+        val (mangaId, number) = chapterUrl.split("/", limit = 2)
+        val presence = PresenceRequest(
+            path = chapterPage.encodedPath,
+            title = "CATHARSIS",
+            device = "mobile",
+            guestId = guestId,
+            totalPages = data.pageTokens.size,
+            mangaTitle = load.seriesName ?: mangaId,
+            chapterNum = JsonPrimitive(number.toBigDecimal()),
+        )
+        val session = ChapterSession(signer, data.pageTokens, data.heartbeat, fetch, presence)
+        client.post("$apiUrl/mangas/chapters/${load.chapterId}/sync-session", syncHeaders, fetch, SyncSessionRequest(load.chapterId, Clock.System.now().toEpochMilliseconds(), 2).toJsonRequestBody()).close()
+        client.post("$apiUrl/presence/heartbeat", fetch, presence.toJsonRequestBody()).close()
+        chapterSessions.put(chapterUrl, session)
+        failedOpen = null
+        return session
+    }
+
+    // The chapter's loader data; null while it asks for a reader pass
+    private suspend fun loadChapter(stream: JsonArray, response: Response, signer: ReaderSigner): ChapterLoad? {
+        val state = stream.turboStreamValue("state")?.stringOrNull
+        when (state) {
+            "captcha" -> return null
+            "error" -> {
+                val status = stream.turboStreamValue("status")?.intOrNull
+                val code = stream.turboStreamValue("code")?.stringOrNull
+                if (status == 401 || code == "LOGIN_REQUIRED") loginRequired()
+                throw response.siteError(code, status ?: response.code)
+            }
+        }
+        // Novel chapters carry their text instead of page images
+        val contentType = stream.turboStreamValue("tipo_contenido")?.stringOrNull
+        if (state == "ok" && contentType != null && contentType != "imagenes") {
+            throw Exception("Este capítulo es solo texto; léelo en WebView")
+        }
+        val blob = stream.turboStreamValue(signer.loaderField)?.stringOrNull
+        if (blob == null && state == "ok") throw IOException(READER_CHANGED)
+        blob ?: throw Exception("Capítulo no disponible: $state; ábrelo en WebView")
+        val chapterId = stream.turboStreamValue("id")?.longOrNull ?: throw IOException(READER_CHANGED)
+        return ChapterLoad(blob, chapterId, stream.turboStreamValue("nombre")?.stringOrNull)
+    }
+
+    // Signer of the reader build the chapter page loads, its bundle hash kept per bundle and seed; caller holds sessionMutex
+    private suspend fun readerSigner(document: Document, chapterPage: HttpUrl): ReaderSigner {
+        val bundleUrl = document.selectFirst("link[rel=modulepreload][href*=/chapter-viewer-]")?.absUrl("href")
+        val seed = document.getElementById("cw-reader-vault")?.attrOrNull("data-cw-seed")
+        if (bundleUrl == null || seed == null) throw IOException(READER_CHANGED)
+        val key = "$bundleUrl#$seed"
+        val bundleHash = preferences.getString(READER_HASH_PREF, null)
+            ?.takeIf { it.substringBeforeLast(' ') == key }
+            ?.substringAfterLast(' ')
+            ?: run {
+                val bundle = client.get(bundleUrl, Fetch.SCRIPT.from(chapterPage)).body.string()
+                ReaderSecret.bundleHash(bundle, seed).also { preferences.edit().putString(READER_HASH_PREF, "$key $it").apply() }
+            }
+        return ReaderSigner("cw", bundleHash, seed)
+    }
+
+    // "<manga id>/<number>" as the site's chapter page
+    private fun chapterPageUrl(chapterUrl: String, suffix: String = ""): HttpUrl {
+        val (mangaId, number) = chapterUrl.split("/", limit = 2)
+        return baseUrl.toHttpUrl().newBuilder()
+            .addPathSegment("manga")
+            .addPathSegment(mangaId)
+            .addPathSegment("chapter")
+            .addPathSegment(number + suffix)
             .build()
     }
 
-    private fun ByteArray.xor(key: Int): ByteArray = ByteArray(size) { (this[it].toInt() xor key).toByte() }
-
-    private fun imul(a: Int, b: Int): Int = (a.toLong() * b.toLong()).toInt()
-
-    private fun seededRandom(key: String): () -> Double {
-        var hash = 0
-        for (c in key) {
-            hash = imul(hash, 31) + c.code
+    // The turbo-stream the page hands its loader in streamController.enqueue("...") calls
+    private fun Document.loaderData(): JsonArray {
+        val text = select("script").joinToString("") { script ->
+            ENQUEUE_REGEX.findAll(script.data()).joinToString("") { "\"${it.groupValues[1]}\"".parseAs<String>() }
         }
-        var state = hash
-        return {
-            state += 1831565813
-            var y = state
-            y = imul(y xor (y ushr 15), y or 1)
-            y = y xor (y + imul(y xor (y ushr 7), y or 61))
-            (y xor (y ushr 14)).toUInt().toLong().toDouble() / 4294967296.0
-        }
+        return text.lineSequence().first().parseAs<JsonArray>()
     }
 
-    private fun descramble(bitmap: Bitmap, key: String): Bitmap {
-        val rand = seededRandom(key)
-        val cols = 8
-        val rows = 8
-        val w = bitmap.width
-        val h = bitmap.height
-
-        val colBounds = IntArray(cols + 1)
-        colBounds[0] = 0
-        colBounds[cols] = w
-        val baseColW = w / cols
-        var x = 0
-        for (i in 0 until cols - 1) {
-            var cw = baseColW + Math.round((rand() * 0.7 - 0.35) * baseColW).toInt()
-            val remaining = cols - 1 - i
-            val maxW = w - x - remaining * 16
-            cw = cw.coerceIn(16, maxOf(16, maxW))
-            x += cw
-            colBounds[i + 1] = x
-        }
-
-        val rowBounds = IntArray(rows + 1)
-        rowBounds[0] = 0
-        rowBounds[rows] = h
-        val baseRowH = h / rows
-        var yy = 0
-        for (i in 0 until rows - 1) {
-            var rh = baseRowH + Math.round((rand() * 0.7 - 0.35) * baseRowH).toInt()
-            val remaining = rows - 1 - i
-            val maxH = h - yy - remaining * 16
-            rh = rh.coerceIn(16, maxOf(16, maxH))
-            yy += rh
-            rowBounds[i + 1] = yy
-        }
-
-        val colPerm = IntArray(cols) { it }
-        for (i in cols - 1 downTo 1) {
-            val j = (rand() * (i + 1)).toInt()
-            val tmp = colPerm[i]
-            colPerm[i] = colPerm[j]
-            colPerm[j] = tmp
-        }
-
-        val rowPerm = IntArray(rows) { it }
-        for (i in rows - 1 downTo 1) {
-            val j = (rand() * (i + 1)).toInt()
-            val tmp = rowPerm[i]
-            rowPerm[i] = rowPerm[j]
-            rowPerm[j] = tmp
-        }
-
-        val invCol = IntArray(cols)
-        for (i in 0 until cols) invCol[colPerm[i]] = i
-        val invRow = IntArray(rows)
-        for (i in 0 until rows) invRow[rowPerm[i]] = i
-
-        val shuffledColPos = IntArray(cols + 1)
-        shuffledColPos[0] = 0
-        for (i in 0 until cols) {
-            val shuffledIdx = colPerm[i]
-            shuffledColPos[i + 1] = shuffledColPos[i] + (colBounds[shuffledIdx + 1] - colBounds[shuffledIdx])
-        }
-
-        val shuffledRowPos = IntArray(rows + 1)
-        shuffledRowPos[0] = 0
-        for (i in 0 until rows) {
-            val shuffledIdx = rowPerm[i]
-            shuffledRowPos[i + 1] = shuffledRowPos[i] + (rowBounds[shuffledIdx + 1] - rowBounds[shuffledIdx])
-        }
-
-        val output = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-        val canvas = Canvas(output)
-        val paint = Paint().apply { isFilterBitmap = false }
-
-        for (row in 0 until rows) {
-            for (col in 0 until cols) {
-                val dx = colBounds[col]
-                val dy = rowBounds[row]
-                val dw = colBounds[col + 1] - colBounds[col]
-                val dh = rowBounds[row + 1] - rowBounds[row]
-                val sx = shuffledColPos[invCol[col]]
-                val sy = shuffledRowPos[invRow[row]]
-                val src = Rect(sx, sy, sx + dw, sy + dh)
-                val dst = Rect(dx, dy, dx + dw, dy + dh)
-                canvas.drawBitmap(bitmap, src, dst, paint)
-            }
-        }
-        return output
+    // React Router turbo-stream: a flat array whose objects map "_<index of a key>" to the index of its value;
+    // negative indexes stand for null and other constants
+    private fun JsonArray.turboStreamValue(key: String): JsonElement? {
+        val keyIndex = indexOfFirst { it is JsonPrimitive && it.isString && it.content == key }
+        if (keyIndex < 0) return null
+        val valueIndex = firstNotNullOfOrNull { (it as? JsonObject)?.getIntOrNull("_$keyIndex") } ?: return null
+        return getOrNull(valueIndex)
     }
 
-    private fun isImage(bytes: ByteArray): Boolean {
-        val b = IntArray(HEADER_SIZE) { bytes[it].toInt() and 0xFF }
-        return (b[0] == 0x52 && b[1] == 0x49 && b[2] == 0x46 && b[3] == 0x46) ||
-            (b[0] == 0x89 && b[1] == 0x50 && b[2] == 0x4E && b[3] == 0x47) ||
-            (b[0] == 0xFF && b[1] == 0xD8 && b[2] == 0xFF) ||
-            (b[0] == 0x47 && b[1] == 0x49 && b[2] == 0x46) ||
-            (b[4] == 0x66 && b[5] == 0x74 && b[6] == 0x79 && b[7] == 0x70)
+    override fun setupPreferenceScreen(screen: PreferenceScreen) {
+        ListPreference(screen.context).apply {
+            key = QUALITY_PREF
+            title = "Calidad de imagen"
+            entries = arrayOf("Carga rápida", "Equilibrada", "Máxima calidad")
+            entryValues = arrayOf("sd", "hq", "hd")
+            setDefaultValue(QUALITY_DEFAULT)
+            summary = "%s"
+        }.also(screen::addPreference)
     }
 
     companion object {
-        private const val PAGE_SIZE = 24
-        private const val HMAC_KEY = "4$^£]C8j%La3"
-        private const val HEADER_SIZE = 12
+        private val PACE_WAIT = 2.minutes
+        private val LIVE_REFRESH = 20.seconds
+        private const val PASS_COOKIE = "cw_rp"
+        private const val PASS_REFUSED = "El sitio rechazó el pase de lectura; vuelve a intentarlo en unos minutos"
+        private const val PASS_EXPIRED = "El pase de lectura caducó; vuelve a abrir el capítulo"
+        private const val PAGE_HOST = "catharsisworld.invalid"
+        private const val FIREFOX_VERSION = 146
+        private val WEBVIEW_USER_AGENT = "Mozilla/5.0 (Android ${Build.VERSION.RELEASE}; Mobile; rv:$FIREFOX_VERSION.0) Gecko/$FIREFOX_VERSION.0 Firefox/$FIREFOX_VERSION.0"
+        private const val QUALITY_PREF = "image_quality"
+        private const val GUEST_ID_PREF = "guest_id"
+        private val ENQUEUE_REGEX = Regex("""streamController\.enqueue\("((?:[^"\\]++|\\.)*+)"\)""")
+        private const val GUEST_ID_CHARS = "0123456789abcdefghijklmnopqrstuvwxyz"
+        private const val QUALITY_DEFAULT = "hd"
+        private const val OLD_HD_PREF = "hd_quality"
+        private const val OLD_WEBVIEW_PREF = "webview_browser"
+        private const val READER_HASH_PREF = "reader_hash"
     }
 }

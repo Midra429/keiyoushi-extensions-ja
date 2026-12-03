@@ -8,10 +8,11 @@ import eu.kanade.tachiyomi.source.model.MangasPage
 import eu.kanade.tachiyomi.source.model.Page
 import eu.kanade.tachiyomi.source.model.SChapter
 import eu.kanade.tachiyomi.source.model.SManga
-import eu.kanade.tachiyomi.source.model.SMangaUpdate
 import keiyoushi.annotation.Source
+import keiyoushi.network.Fetch
 import keiyoushi.network.get
 import keiyoushi.source.KeiSource
+import keiyoushi.source.SMangaUpdate
 import keiyoushi.utils.asJsoup
 import keiyoushi.utils.getPreferencesLazy
 import keiyoushi.utils.tryParseDate
@@ -56,7 +57,7 @@ abstract class DassouScan :
             }
         }.build()
 
-        return parseCatalogue(client.get(url).asJsoup())
+        return parseCatalogue(client.get(url, Fetch.DOCUMENT).asJsoup())
     }
 
     // ============================== Latest ===============================
@@ -69,7 +70,7 @@ abstract class DassouScan :
             }
         }.build()
 
-        return parseCatalogue(client.get(url).asJsoup())
+        return parseCatalogue(client.get(url, Fetch.DOCUMENT).asJsoup())
     }
 
     // ============================== Search ===============================
@@ -82,18 +83,22 @@ abstract class DassouScan :
             }
         }.build()
 
-        return parseCatalogue(client.get(url).asJsoup())
+        return parseCatalogue(client.get(url, Fetch.DOCUMENT).asJsoup())
     }
 
     private fun parseCatalogue(document: Document): MangasPage {
-        val mangas = document.select("article.dsc-cat-card").map { element ->
-            SManga.create().apply {
-                title = element.attr("data-title")
-                    .ifEmpty { element.selectFirst(".dsc-cat-card__title a")?.text().orEmpty() }
-                    .ifEmpty { throw Exception("Title is empty") }
-                setUrlWithoutDomain(element.selectFirst("a.dsc-cat-card__cover-link, .dsc-cat-card__title a, a.dsc-cat-card__open")!!.absUrl("href"))
+        val mangas = document.select("article.ap-rel").map { element ->
+            val titleElement = element.selectFirst("a.ap-rel__title")
+                ?: throw Exception("Title is empty")
 
-                thumbnail_url = element.selectFirst(".dsc-cat-card__cover img")?.attr("abs:src")
+            SManga.create().apply {
+                title = titleElement.text()
+                    .ifEmpty { throw Exception("Title is empty") }
+
+                setUrlWithoutDomain(titleElement.absUrl("href"))
+
+                thumbnail_url = element.selectFirst("img.dsc-cover-img")
+                    ?.attr("abs:src")
             }
         }
 
@@ -111,7 +116,7 @@ abstract class DassouScan :
         if (url.pathSegments.firstOrNull() != "manga" || url.pathSegments.size != 2) {
             return null
         }
-        return parseMangaDetails(client.get(url).asJsoup())
+        return parseMangaDetails(client.get(url, Fetch.DOCUMENT).asJsoup())
     }
 
     override suspend fun fetchMangaUpdate(
@@ -120,7 +125,7 @@ abstract class DassouScan :
         fetchDetails: Boolean,
         fetchChapters: Boolean,
     ): SMangaUpdate {
-        val document = client.get(getMangaUrl(manga)).asJsoup()
+        val document = client.get(getMangaUrl(manga), Fetch.DOCUMENT).asJsoup()
         return SMangaUpdate(parseMangaDetails(document), parseChapterList(document))
     }
 
@@ -166,7 +171,7 @@ abstract class DassouScan :
     // =============================== Pages ===============================
 
     override suspend fun getPageList(chapter: SChapter): List<Page> {
-        val document = client.get(getChapterUrl(chapter)).asJsoup()
+        val document = client.get(getChapterUrl(chapter), Fetch.DOCUMENT).asJsoup()
 
         return document.select("#dsc-chapter-reader-content .dsc-chapter-strip-img").mapIndexed { i, img ->
             val url = img.attr("abs:data-src").ifEmpty { img.attr("abs:src") }

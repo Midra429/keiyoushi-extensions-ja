@@ -9,10 +9,11 @@ import eu.kanade.tachiyomi.source.model.MangasPage
 import eu.kanade.tachiyomi.source.model.Page
 import eu.kanade.tachiyomi.source.model.SChapter
 import eu.kanade.tachiyomi.source.model.SManga
-import eu.kanade.tachiyomi.source.model.SMangaUpdate
 import keiyoushi.annotation.Source
+import keiyoushi.network.Fetch
 import keiyoushi.network.get
 import keiyoushi.source.KeiSource
+import keiyoushi.source.SMangaUpdate
 import keiyoushi.utils.asJsoup
 import keiyoushi.utils.extractNextJs
 import keiyoushi.utils.getPreferencesLazy
@@ -33,11 +34,17 @@ abstract class RimuScans :
 
     // =============================== Popular ==============================
 
-    override suspend fun getPopularManga(page: Int): MangasPage = seriesParse("$baseUrl/api/series?sort=rating&page=$page".toHttpUrl())
+    override suspend fun getPopularManga(page: Int): MangasPage = seriesParse("$baseUrl/api/series?sort=popular&page=$page".toHttpUrl())
 
     // =============================== Latest ===============================
 
-    override suspend fun getLatestUpdates(page: Int): MangasPage = seriesParse("$baseUrl/api/series?page=$page".toHttpUrl())
+    // The API's "updated" sort is bumped by page views, but the home page embeds every series with its newest
+    // chapters. Sorted here because the site puts promoted series first.
+    override suspend fun getLatestUpdates(page: Int): MangasPage {
+        val entries = client.get(baseUrl, Fetch.DOCUMENT).extractNextJs<List<LatestEntryDto>>()
+            ?: throw Exception("Dernières sorties introuvables")
+        return MangasPage(entries.sortedByDescending { it.lastRelease }.map { it.toSManga(baseUrl) }, false)
+    }
 
     // =============================== Search ===============================
 
@@ -79,12 +86,12 @@ abstract class RimuScans :
 
     override val supportsFilterFetching get() = true
 
-    override suspend fun fetchFilterData(): JsonElement = client.get("$baseUrl/api/admin/genres").parseAs<GenresDto>().toJsonElement()
+    override suspend fun fetchFilterData(): JsonElement = client.get("$baseUrl/api/admin/genres", Fetch.XHR).parseAs<GenresDto>().toJsonElement()
 
     override fun getFilterList(data: JsonElement?): FilterList = getRimuFilterList(data?.parseAs<GenresDto>()?.genres)
 
     private suspend fun seriesParse(url: HttpUrl): MangasPage {
-        val dto = client.get(url).parseAs<SeriesListDto>()
+        val dto = client.get(url, Fetch.XHR).parseAs<SeriesListDto>()
         val mangas = dto.series.map { it.toSManga(baseUrl) }
         return MangasPage(mangas, dto.hasMore)
     }
@@ -99,7 +106,7 @@ abstract class RimuScans :
         fetchDetails: Boolean,
         fetchChapters: Boolean,
     ): SMangaUpdate {
-        val response = client.get(getMangaUrl(manga))
+        val response = client.get(getMangaUrl(manga), Fetch.DOCUMENT)
         val slug = response.request.url.pathSegments.last()
         val document = response.asJsoup()
 
@@ -138,23 +145,23 @@ abstract class RimuScans :
     // =============================== Pages ================================
 
     override suspend fun getPageList(chapter: SChapter): List<Page> {
-        val response = client.get(getChapterUrl(chapter))
+        val response = client.get(getChapterUrl(chapter), Fetch.DOCUMENT)
         val chapterNumber = response.request.url.pathSegments.last().toDoubleOrNull()
             ?: throw Exception("Numéro de chapitre absent de la requête")
 
-        val chapters = collectChapters(response.asJsoup())
-        val chapter = chapters.firstOrNull { it.number == chapterNumber && it.images.isNotEmpty() }
-            ?: chapters.firstOrNull { it.number == chapterNumber }
-            ?: throw Exception("Chapitre introuvable")
+        // Locked premium pages carry no chapter data at all, so the lock is only known from the chapter list.
+        val images = collectChapters(response.asJsoup())
+            .firstOrNull { it.number == chapterNumber && it.images.isNotEmpty() }
+            ?.images
+            ?: throw Exception(
+                if (chapter.name.startsWith("🔒")) {
+                    "Ce chapitre est premium. Lisez-le sur le site."
+                } else {
+                    "Aucune image trouvée pour ce chapitre"
+                },
+            )
 
-        if (chapter.images.isEmpty()) {
-            if (chapter.type.equals("PREMIUM", ignoreCase = true)) {
-                throw Exception("Ce chapitre est premium. Lisez-le sur le site.")
-            }
-            throw Exception("Aucune image trouvée pour ce chapitre")
-        }
-
-        return chapter.images.sortedBy { it.order }.mapIndexed { i, img ->
+        return images.sortedBy { it.order }.mapIndexed { i, img ->
             Page(i, imageUrl = img.url.toAbsoluteUrl(baseUrl))
         }
     }

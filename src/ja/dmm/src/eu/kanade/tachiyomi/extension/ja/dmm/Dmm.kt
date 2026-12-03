@@ -9,16 +9,17 @@ import eu.kanade.tachiyomi.source.model.MangasPage
 import eu.kanade.tachiyomi.source.model.Page
 import eu.kanade.tachiyomi.source.model.SChapter
 import eu.kanade.tachiyomi.source.model.SManga
-import eu.kanade.tachiyomi.source.model.SMangaUpdate
 import keiyoushi.annotation.Source
 import keiyoushi.lib.coverbackground.CoverBackgroundInterceptor
 import keiyoushi.lib.coverbackground.withCoverBackground
 import keiyoushi.lib.publus.PublusContent
 import keiyoushi.lib.publus.PublusInterceptor
 import keiyoushi.lib.publus.fetchPages
+import keiyoushi.network.Fetch
 import keiyoushi.network.addCookie
 import keiyoushi.network.get
 import keiyoushi.source.KeiSource
+import keiyoushi.source.SMangaUpdate
 import keiyoushi.utils.asJsoup
 import keiyoushi.utils.firstInstanceOrNull
 import keiyoushi.utils.getPreferencesLazy
@@ -73,12 +74,12 @@ abstract class Dmm :
 
     override suspend fun getPopularManga(page: Int): MangasPage {
         val url = listingRequestUrl(baseUrl, page, "ranking")
-        return client.get(url, desktopHeaders).toMangasPage()
+        return client.get(url, desktopHeaders, Fetch.DOCUMENT).toMangasPage()
     }
 
     override suspend fun getLatestUpdates(page: Int): MangasPage {
         val url = listingRequestUrl(baseUrl, page, "date")
-        return client.get(url, desktopHeaders).toMangasPage()
+        return client.get(url, desktopHeaders, Fetch.DOCUMENT).toMangasPage()
     }
 
     override suspend fun getSearchMangaList(page: Int, query: String, filters: FilterList): MangasPage {
@@ -86,7 +87,7 @@ abstract class Dmm :
             return getLibraryManga(page)
         }
         val url = searchRequestUrl(baseUrl, page, query)
-        return client.get(url, desktopHeaders).toMangasPage()
+        return client.get(url, desktopHeaders, Fetch.DOCUMENT).toMangasPage()
     }
 
     override fun getFilterList(data: JsonElement?) = FilterList(
@@ -97,7 +98,7 @@ abstract class Dmm :
 
     private suspend fun getLibraryManga(page: Int): MangasPage {
         val url = libraryRequestUrl(baseUrl, shopName, page)
-        return client.get(url, cacheControl = CacheControl.FORCE_NETWORK)
+        return client.get(url, Fetch.XHR, CacheControl.FORCE_NETWORK)
             .parseAs<LibraryResponse>()
             .toMangasPage(shopName)
     }
@@ -137,7 +138,7 @@ abstract class Dmm :
                 .addQueryParameter("device_type", "sp")
                 .addQueryParameter("format_webp", "1")
                 .build()
-            client.get(url).parseAs<DetailsResponse>().toSManga()
+            client.get(url, Fetch.XHR).parseAs<DetailsResponse>().toSManga()
         }
 
         val hideLocked = preferences.getBoolean(HIDE_LOCKED_PREF_KEY, false)
@@ -168,7 +169,7 @@ abstract class Dmm :
             .addQueryParameter("page", page.toString())
             .addQueryParameter("per_page", PER_PAGE.toString())
             .build()
-        return client.get(url).parseAs<ChapterResponse>()
+        return client.get(url, Fetch.XHR).parseAs<ChapterResponse>()
     }
 
     override fun getChapterUrl(chapter: SChapter): String = chapter.memo["viewerUrl"]?.string
@@ -179,7 +180,7 @@ abstract class Dmm :
             ?: throw Exception("WebViewでログインし、この書籍を購入してください。")
 
         val url = viewerUrl.takeIf { it.queryParameter("cid") != null }
-            ?: client.get(viewerUrl).use { it.request.url }
+            ?: client.get(viewerUrl, Fetch.DOCUMENT).use { it.request.url }
 
         val authUrl = "$baseUrl/viewerapi/auth/".toHttpUrl().newBuilder()
             .addQueryParameter("cid", url.queryParameter("cid"))
@@ -188,7 +189,7 @@ abstract class Dmm :
             }
             .build()
 
-        val content = client.get(authUrl).parseAs<PublusContent>()
+        val content = client.get(authUrl, Fetch.XHR).parseAs<PublusContent>()
         return client.fetchPages(content.url!!, content.authInfo?.toAuth())
     }
 

@@ -6,7 +6,7 @@ plugins {
 
 keiyoushi {
     name = "ブックウォーカー"
-    versionCode = 17
+    versionCode = 18
     contentWarning = ContentWarning.MIXED
     libVersion = "1.6"
 
@@ -19,7 +19,6 @@ keiyoushi {
 
 android {
     sourceSets.named("test") {
-        kotlin.directories.add("test")
         resources.srcDir("test/resources")
     }
 }
@@ -32,7 +31,4 @@ tasks.matching { it.name.startsWith("ksp") && it.name.contains("UnitTest") }.con
 dependencies {
     implementation(project(":lib:coverbackground"))
     implementation(project(":lib:publus"))
-    testImplementation(libs.bundles.common)
-    testImplementation(libs.tachiyomi.lib.v16)
-    testImplementation(libs.junit)
 }

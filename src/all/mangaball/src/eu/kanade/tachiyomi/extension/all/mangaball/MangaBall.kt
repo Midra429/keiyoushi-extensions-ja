@@ -1,6 +1,5 @@
 package eu.kanade.tachiyomi.extension.all.mangaball
 
-import android.util.Log
 import androidx.preference.PreferenceScreen
 import androidx.preference.SwitchPreferenceCompat
 import eu.kanade.tachiyomi.network.POST
@@ -10,11 +9,13 @@ import eu.kanade.tachiyomi.source.model.MangasPage
 import eu.kanade.tachiyomi.source.model.Page
 import eu.kanade.tachiyomi.source.model.SChapter
 import eu.kanade.tachiyomi.source.model.SManga
-import eu.kanade.tachiyomi.source.model.SMangaUpdate
 import keiyoushi.annotation.Source
+import keiyoushi.network.Fetch
+import keiyoushi.network.fetch
 import keiyoushi.network.get
 import keiyoushi.network.post
 import keiyoushi.source.KeiSource
+import keiyoushi.source.SMangaUpdate
 import keiyoushi.utils.JSON_MEDIA_TYPE
 import keiyoushi.utils.firstInstanceOrNull
 import keiyoushi.utils.getPreferencesLazy
@@ -122,8 +123,15 @@ abstract class MangaBall :
                 addQueryParameter("keyword", query.trim())
             }
 
+            // Popular and Latest pass no filters, so they only list titles translated to the source's language.
+            if (filters.firstInstanceOrNull<TranslatedLanguageFilter>()?.state != false) {
+                addQueryParameter("chapterLanguage", siteLang.joinToString(","))
+            }
+
             filters.firstInstanceOrNull<TypeFilter>()?.selected?.takeIf { it.isNotEmpty() }
                 ?.let { addQueryParameter("type", it) }
+            filters.firstInstanceOrNull<OriginalLanguageFilter>()?.selected?.takeIf { it.isNotEmpty() }
+                ?.let { addQueryParameter("originalLanguage", it) }
             filters.firstInstanceOrNull<DemographicFilter>()?.selected?.takeIf { it.isNotEmpty() }
                 ?.let { addQueryParameter("publicationDemographic", it) }
             filters.firstInstanceOrNull<StatusFilter>()?.selected?.takeIf { it.isNotEmpty() }
@@ -140,12 +148,14 @@ abstract class MangaBall :
             }
         }.build()
 
-        return client.get(url, headers).parseAs<SearchResponse>().toMangasPage()
+        return client.get(url, Fetch.XHR).parseAs<SearchResponse>().toMangasPage()
     }
 
     override fun getFilterList(data: JsonElement?) = FilterList(
         SortFilter(),
+        TranslatedLanguageFilter(),
         TypeFilter(),
+        OriginalLanguageFilter(),
         DemographicFilter(),
         StatusFilter(),
         TagModeFilter(),
@@ -162,14 +172,14 @@ abstract class MangaBall :
             "title-detail" -> url.pathSegments.getOrNull(1)
             "chapter-detail" -> url.pathSegments.getOrNull(1)
                 ?.let { chapterId ->
-                    client.get("$baseUrl/api/v1/chapter-detail?chapter_id=$chapterId")
+                    client.get(chapterDetailUrl(chapterId), Fetch.XHR)
                         .parseAs<ChapterDetailResponse>()
                         .data.chapter.titleId
                 }
             else -> null
         } ?: return null
 
-        return getMangaDetails(id)
+        return getMangaDetails(id).apply { initialized = true }
     }
 
     override fun getMangaUrl(manga: SManga): String {
@@ -178,7 +188,7 @@ abstract class MangaBall :
         return "$baseUrl/title-detail/$id"
     }
 
-    private suspend fun getMangaDetails(idOrSlug: String): SManga = client.get("$baseUrl/api/v1/title/detail/$idOrSlug")
+    private suspend fun getMangaDetails(idOrSlug: String): SManga = client.get("$baseUrl/api/v1/title/detail/$idOrSlug", Fetch.XHR)
         .parseAs<TitleResponse>()
         .data
         .toSManga()
@@ -216,7 +226,7 @@ abstract class MangaBall :
     private suspend fun getChapterList(titleId: String): List<SChapter> {
         val body = TitleIdRequest(titleId).toJsonBody()
 
-        val chapters = client.post("$baseUrl/api/v1/chapter/chapter-listing-by-title-id", headers, body)
+        val chapters = client.post("$baseUrl/api/v1/chapter/chapter-listing-by-title-id", Fetch.XHR, body)
             .parseAs<ChapterListResponse>()
             .data
             .mapNotNull { it.toSChapter(siteLang) }
@@ -229,7 +239,7 @@ abstract class MangaBall :
     override fun getChapterUrl(chapter: SChapter): String = "$baseUrl/chapter-detail/${chapter.url}"
 
     override suspend fun getPageList(chapter: SChapter): List<Page> {
-        val pages = client.get("$baseUrl/api/v1/chapter-detail?chapter_id=${chapter.url}")
+        val pages = client.get(chapterDetailUrl(chapter.url), Fetch.XHR)
             .parseAs<ChapterDetailResponse>()
             .data.chapter.pages
 
@@ -238,9 +248,13 @@ abstract class MangaBall :
         return pages.mapIndexed { index, url -> Page(index, imageUrl = url) }
     }
 
+    private fun chapterDetailUrl(chapterId: String) = "$baseUrl/api/v1/chapter-detail".toHttpUrl().newBuilder()
+        .addQueryParameter("chapter_id", chapterId)
+        .build()
+
     private fun updateViews(chapterId: String) {
         val body = ViewRequest(chapterId, "chapter").toJsonBody()
-        val request = POST("$baseUrl/api/v1/views/update", headers, body)
+        val request = POST("$baseUrl/api/v1/views/update", headers, body).newBuilder().fetch(Fetch.XHR).build()
 
         client.newCall(request)
             .enqueue(
@@ -249,9 +263,7 @@ abstract class MangaBall :
                         response.closeQuietly()
                     }
 
-                    override fun onFailure(call: Call, e: IOException) {
-                        Log.e(name, "Failed to update views", e)
-                    }
+                    override fun onFailure(call: Call, e: IOException) {}
                 },
             )
     }
@@ -271,8 +283,8 @@ abstract class MangaBall :
 }
 
 private const val NSFW_PREF = "nsfw_pref"
-private const val LEGACY_HOST = "mangaball.net"
+private const val LEGACY_HOST = "mangaball.com"
 
 // OkHttp 5 appends "; charset=utf-8" when a request body is built from a String, and this API
 // rejects any Content-Type other than a bare "application/json" with HTTP 400.
-private inline fun <reified T> T.toJsonBody(): RequestBody = toJsonString().toByteArray().toRequestBody(JSON_MEDIA_TYPE)
+private inline fun <reified T> T.toJsonBody(): RequestBody = toJsonString().encodeToByteArray().toRequestBody(JSON_MEDIA_TYPE)

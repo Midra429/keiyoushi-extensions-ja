@@ -10,6 +10,7 @@
 - 追記：2026-10-24のビビビコミック改修（上記コミット以降の変更）を含む。
 - 比較元：上記マージで取り込まれた上流の `d64b4deac0205e823f296a3485f4ba759dc5e3cf`
 - 上流：`keiyoushi/extensions-source`
+- 追記：2026-12-03に上流の `5582de79d8aefcc287371fe28ab455d0dd93e54c` までをマージ。詳細は[上流の取り込み（2026-12-03）](#上流の取り込み2026-12-03)を参照。以降のフォーク独自差分は、この上流コミットと比較する。
 
 上流の現在の最新版との比較ではなく、取り込み済み上流に対するフォーク独自の差分です。初回調査は上記コミットまでを対象とし、今回はビビビコミックの改修と配布設定・ドキュメントの更新を追記しています。
 
@@ -82,7 +83,7 @@ DMM／FANZAとブックウォーカーでは、購入済みフィルターを通
 - 「ロックされた章を表示する」「ログインが必要な章を表示する」と、その説明・ログイン／購入案内・検索の「絞り込み」を日本語化。設定キーと初期値（いずれも有効）は維持。
 - ランキング、更新順・カテゴリ一覧、キーワード検索、作品詳細のすべてで表紙URLに加工マーカーを付与。
 - 表紙処理を本文画像の復号処理（`ImageInterceptor`）より前に配置。本文ページの`#scramble=`は既存の復号処理で扱う。
-- 拡張の`versionCode`は0から1、共通テーマの`baseVersionCode`は1から2に更新し、生成バージョンは`1.6.3`。
+- 拡張の`versionCode`は0から1、共通テーマの`baseVersionCode`は1から2に更新し、生成バージョンは`1.6.3`（2026-12-03の上流取り込み後は`1.6.5`）。
 
 ### ブックウォーカーの無料章フィルター
 
@@ -148,6 +149,60 @@ JDK 25とAndroid SDK 37で以下を実行し、すべて成功しました。ロ
 - デバッグAPK：`src/ja/bibibicomic/build/outputs/apk/debug/tachiyomi-ja.bibibicomic-v1.6.3.apk`。
 - `store.json`の7モジュールが重複せず存在することと、`git diff --check`の成功を確認。
 - ビビビコミックのAndroid実機での表示・読書・ログイン／購入の確認は未実施。[README-JA.md](../README-JA.md#実機確認項目)に確認項目を記載。
+
+## 上流の取り込み（2026-12-03）
+
+上流 `keiyoushi/extensions-source` の `main`（`5582de79d8aefcc287371fe28ab455d0dd93e54c`、971コミット分）をマージしました。取り込み前の `main` はローカルタグ `pre-upstream-sync-2026-12-03`（`a5d03f9b7`）に残しています。
+
+### 競合の解消方針
+
+競合したのは、GigaViewer・ComiciViewer・ブックウォーカー・DMM・カドコミ・少年ジャンプ＋の12ファイルです。上流側の変更はいずれもコアAPI移行に伴う機械的な修正だったため、フォーク側の実装を残したうえで上流の移行内容を当てはめました。
+
+- 日本語の文言はフォーク側を採用。カドコミの非公開時メッセージは上流でも日本語化されていたが、フォークの「この章は現在公開されていません。」を維持。
+- ブックウォーカーの `resolveSeriesId()` は、フォークで削除済み（呼び出し元なし）のため、上流の修正は取り込まずに削除したままとした。
+
+### コアAPI移行への追従
+
+上流で入った以下の変更に、フォーク独自のコード（競合しなかったファイルを含む）を合わせています。
+
+- `client.get`／`client.post` に `Fetch` の指定が必須になった（#20573）。ページ取得は `Fetch.DOCUMENT`、JSON APIは `Fetch.XHR` を指定。DMMの購入済み一覧（`/ajax/bff/library/`）、ブックウォーカーの購入済み一覧・単独書籍ページ、ワンパンマンのトップページと `metadata.json` も同様に移行。
+- `SMangaUpdate` が `keiyoushi.source.SMangaUpdate` に移った（#21272）。ワンパンマンのimportを変更。
+- 表紙はアプリからの取得時に `Fetch.IMAGE` のブラウザヘッダー付きで送られるようになった。`CoverBackgroundInterceptor` は `request.newBuilder()` で要求を組み立てるため、この扱いは保たれる。
+- 拡張・ライブラリのテストは、上流のプラグインが `test` ディレクトリとテスト用依存関係を自動で設定するようになったため、DMM・ブックウォーカー・表紙共通ライブラリの重複設定を削除。ブックウォーカーの `test/resources`、単体テスト用KSPの無効化、Robolectricの依存は残している。GigaViewer（テーマ用プラグインは自動設定しない）の設定はそのまま。
+
+### バージョン
+
+フォーク側の値に上流側の増分を加え、両方より大きくなるようにしています。
+
+| モジュール | 取り込み前 | 取り込み後 | 生成バージョン |
+| --- | --- | --- | --- |
+| GigaViewer（`baseVersionCode`） | 4 | 5 | - |
+| ComiciViewer（`baseVersionCode`） | 2 | 4 | - |
+| DMM | 10 | 11 | 1.6.11 |
+| ブックウォーカー | 17 | 18 | 1.6.18 |
+| カドコミ | 7 | 8 | 1.6.8 |
+| 少年ジャンプ＋ | 6 | 7 | 1.6.12 |
+| となりのヤングジャンプ | 6 | 6（テーマ側で更新） | 1.6.11 |
+| ワンパンマン（ＯＮＥ） | 5 | 6 | 1.6.6 |
+| ビビビコミック | 1 | 1（テーマ側で更新） | 1.6.5 |
+
+パッケージ名・ソースIDは変更していません（生成された `keiyoushi-source-info.json` で確認）。
+
+### 配布・CI
+
+- 個人ストア用の [personal_store.yml](../.github/workflows/personal_store.yml) の `actions/setup-java`（v6.3.0）と `gradle/actions/setup-gradle`（v6.4.1）を上流と同じ版に更新。
+- 上流でインデックス形式に `Index.iconUrl` と `contentHash` が追加されたが、[build-personal-index.py](../.github/scripts/build-personal-index.py) はどちらも使わないため変更なし。`index_pb2.py` の生成元protobufは7.35.1のままで、ワークフローの `protobuf==7.36.2` で読み込める。
+- 上流のビルド・公開系ワークフローは、フォーク上では従来どおりスキップされる。`build_push.yml` に追加された `mirror` ジョブは実行されるが、呼び出し先の `codeberg_mirror.yml` 側のジョブがリポジトリ名で除外される。リポジトリ名の条件がない `zizmor.yml`（ワークフローの静的検査）はフォークでも実行される。
+
+### 検証結果（2026-12-03）
+
+JDK 25（Gradleが取得した `eclipse_adoptium-25`）とローカルのAndroid SDKで以下を実行し、すべて成功しました。
+
+- 配布対象7拡張の `spotlessApply`・`assembleRelease`・`lintRelease`（spotlessによる変更はなし）。
+- GigaViewer・ComiciViewer・表紙共通ライブラリの `lintRelease`。
+- 単体テスト：DMM 20件、ブックウォーカー 35件、GigaViewer 4件、表紙共通ライブラリ 20件がすべて成功。
+- release lintはエラー0件。警告は上流で追加されたlintルール（`KeiHardcodedUserAgent`、`KeiRegexEscaping`、`KeiRedundantSourceName` など）と、従来からある生成Manifestの `allowBackup` 等の指摘のみ。
+- 実機での動作確認は未実施。特に、表紙が `Fetch.IMAGE` のヘッダー付きで取得されるようになったため、各ストアの表紙が従来どおり表示・加工されるかを確認する。
 
 ## 次のスレッドへの引き継ぎ
 
