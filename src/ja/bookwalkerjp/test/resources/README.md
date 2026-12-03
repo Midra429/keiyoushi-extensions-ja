@@ -6,6 +6,35 @@ Fixtures were obtained from these public BOOK☆WALKER endpoints on 2026-10-19:
 
 The JSON fixtures retain the identity and series fields. Unused fields were removed and description/copyright fields were set to null. No authenticated account data is included. Purchased/free button cases in `StandaloneBookTest` use constructed HTML; authenticated-device validation is still required.
 
+## Store redesign (version 1.6.19, 2026-12-03)
+
+The store moved popular, latest, book search, and series volume lists to new `t-c-*` components.
+Popular, latest, and book search (`wa=0`) now request `detail=1` and parse
+`.t-c-list-main-content .t-c-general-card`. Without `detail=1`, search returns tiles whose
+series title links to the first volume, so series would be stored as `de<uuid>`. Episode search
+(`wa=1`), episode series pages (`.p-episode__list`), the book page `#js-read-check`, and the
+member/library APIs were unchanged.
+
+Covers come from `data-lazy-src`, because `src` is a loading placeholder. Listing covers are now
+223×316px. Series volume lists parse `.t-c-list-main-content .t-c-tile-card` with
+`.t-c-read-button`, `.t-c-read-free-button`, and `.t-c-read-trial-button`. The next page comes
+from `a[data-action-label=pager_next]`, which is absent on the last page.
+
+The Kotlin parser was run on anonymous live snapshots:
+
+- Popular pages 1 and 2: 60 / 60 series.
+- Latest page 1: 60 entries, 35 series and 25 books.
+- Book search: 60 entries.
+- Episode search: 100 entries.
+- Kingdom volume list pages 1 and 2: 60 / 23 entries, with no next page after page 2.
+
+Purchased-volume markup was not observed on any page while signed out. `SeriesListTest`
+builds it from the store CSS rule
+`.t-c-card-single-action__button.--read .t-c-read-button`. The list script fetches
+nothing on load; it requests `/prx/list-inner-content/` only when the view mode changes.
+Ownership state is therefore expected in the server-rendered HTML. Signed-in validation
+is still required.
+
 ## Detailed listings (version 1.6.15)
 
 Popular and latest now request `/category/2/?order=rank&detail=1&page=N` and

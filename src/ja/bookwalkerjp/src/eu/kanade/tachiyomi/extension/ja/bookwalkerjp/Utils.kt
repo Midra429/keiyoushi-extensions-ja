@@ -16,11 +16,12 @@ internal fun categoryListingUrl(baseUrl: String, order: String, page: Int): Http
     .addQueryParameter("page", page.toString())
     .build()
 
+// Episode (wa=1) search results still use the old tile layout.
 internal fun Document.toMangasPage(): MangasPage {
-    val mangas = select(".o-card-wrap, .m-tile, .o-tile--series").map {
-        val link = it.selectFirst(".o-card-ttl a, a.m-book-item__title, .o-tile-ttl a")!!
+    val mangas = select(".t-c-list-main-content .t-c-general-card, .o-tile--series").map {
+        val link = it.selectFirst("a.t-o-heading-book-title__link, .o-tile-ttl a")!!
         SManga.create().apply {
-            title = link.selectFirst(".o-card-ttl__text")?.text() ?: link.text()
+            title = link.text()
             thumbnail_url = it.listingCoverUrl()
             val href = link.absUrl("href").toHttpUrl().pathSegments
             url = if (href.first() == "series") href[1] else href[0]
@@ -29,10 +30,10 @@ internal fun Document.toMangasPage(): MangasPage {
     return MangasPage(mangas, hasNextPage())
 }
 
-internal fun Document.hasNextPage(): Boolean = selectFirst(".o-pager-next a:not(.o-pager-box-btn_hidden), a[data-action-label=次のページへ]:not(.o-pager-box-btn_hidden)") != null
+internal fun Document.hasNextPage(): Boolean = selectFirst("a[data-action-label=pager_next], a[data-action-label=次のページへ]:not(.o-pager-box-btn_hidden)") != null
 
-internal fun Element.listingCoverUrl(): String? = selectFirst(".m-thumb__image img, .o-tile-book-img img")
-    ?.takeIf { it.attr("data-original").isNotEmpty() }
-    ?.absUrl("data-original")
-    ?.takeIf(String::isNotEmpty)
-    .withCoverBackground()
+internal fun Element.listingCoverUrl(): String? {
+    val img = selectFirst("img.t-o-thumbnail__img, .o-tile-book-img img") ?: return null
+    val attr = listOf("data-lazy-src", "data-original").firstOrNull { img.attr(it).isNotEmpty() } ?: return null
+    return img.absUrl(attr).takeIf(String::isNotEmpty).withCoverBackground()
+}

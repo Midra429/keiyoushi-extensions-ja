@@ -96,6 +96,7 @@ abstract class BookWalkerJp :
             .addQueryParameter("order", sort.value)
             .addQueryParameter("wa", search.value)
             .addQueryParameter("np", "0")
+            .addQueryParameter("detail", "1")
             .addQueryParameter("page", page.toString())
             .build()
         return client.get(url, desktopHeaders, Fetch.DOCUMENT).asJsoup().toMangasPage()
@@ -170,9 +171,9 @@ abstract class BookWalkerJp :
         var page = 1
         var document = firstPage ?: client.get(seriesListUrl(seriesId, page), desktopHeaders, Fetch.DOCUMENT).asJsoup()
         while (true) {
-            val items = document.select(".m-tile-list .m-book-item")
+            val items = document.select(SERIES_LIST_ITEM)
             if (items.isEmpty()) break
-            items.mapNotNullTo(chapters) { it.toSChapter(hideLocked, hideFree) }
+            items.mapNotNullTo(chapters) { it.toSeriesListChapter(hideLocked, hideFree)?.toSChapter() }
             if (!document.hasNextPage()) break
             page++
             document = client.get(seriesListUrl(seriesId, page), desktopHeaders, Fetch.DOCUMENT).asJsoup()
@@ -190,28 +191,6 @@ abstract class BookWalkerJp :
         .addQueryParameter("detail", "0")
         .addQueryParameter("page", page.toString())
         .build()
-
-    private fun Element.toSChapter(hideLocked: Boolean, hideFree: Boolean): SChapter? {
-        val purchasedButton = selectFirst(".a-icon-btn--read")
-        val freeButton = selectFirst(".a-icon-btn--free")
-        val readButton = purchasedButton ?: freeButton
-        val trialButton = selectFirst(".a-icon-btn--trial")
-        val link = bookLink()
-        if (hideFree && shouldHideFreeChapter(purchasedButton != null, freeButton != null, link.text())) return null
-        val prefix = when {
-            readButton != null -> ""
-            trialButton != null -> "🔒 （試し読み） "
-            else -> "🔒 "
-        }
-        if (hideLocked && prefix.isNotEmpty()) return null
-        val viewerUrl = (readButton ?: trialButton)?.absUrl("href") ?: link.absUrl("href")
-
-        return SChapter.create().apply {
-            name = prefix + link.text()
-            url = link.attr("data-uuid")
-            memo = buildJsonObject { put("viewerUrl", viewerUrl) }
-        }
-    }
 
     private fun Document.toWayomiChapters(hideLocked: Boolean, hideFree: Boolean): List<SChapter> = select(".p-episode__list a[data-book-uuid]")
         .mapNotNull { it.toWayomiChapter(hideLocked, hideFree) }
@@ -241,10 +220,7 @@ abstract class BookWalkerJp :
     private fun seriesUrl(seriesId: String): HttpUrl = "$baseUrl/series/$seriesId/".toHttpUrl()
     private fun Document.firstEpisodeId(): String = "de" + selectFirst(".p-episode__list a[data-book-uuid]")!!.attr("data-book-uuid")
 
-    private fun Document.firstBookId(): String = selectFirst(".m-tile-list .m-book-item")!!.bookId()
-
-    private fun Element.bookLink(): Element = selectFirst("a.m-book-item__title")!!
-    private fun Element.bookId(): String = bookLink().absUrl("href").toHttpUrl().pathSegments.first()
+    private fun Document.firstBookId(): String = selectFirst(SERIES_LIST_ITEM)!!.seriesListBookLink().absUrl("href").toHttpUrl().pathSegments.first()
 
     private val publusAuth = PublusAuthHandler(AUTH_REFRESH_INTERVAL) { session ->
         val cUrl = session["cUrl"]!!.toHttpUrl()
